@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+
+# Certificates and private keys
+certs/
+*.pem
+*.key
+
+# Logs
+*.log
+
+# OS files
+.DS_Store

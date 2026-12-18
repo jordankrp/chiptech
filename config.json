@@ -1,0 +1,11 @@
+{
+  "mqtt": {
+    "endpoint": "acdt8iqhjc5c7-ats.iot.eu-west-1.amazonaws.com",
+    "port": 8883,
+    "protocol": "mqtts",
+    "clientId": "line8",
+    "ca": "./certs/AmazonRootCA1.pem",
+    "cert": "./certs/certificate.pem.crt",
+    "key": "./certs/private.pem.key"
+  }
+}

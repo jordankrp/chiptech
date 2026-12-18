@@ -1,0 +1,19 @@
+{
+  "name": "chiptech-oee-starter",
+  "version": "1.0.0",
+  "description": "Starting point for the ChipTech factory OEE assignment",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "mqtt": "^5.10.4"
+  },
+  "devDependencies": {
+    "@types/node": "24.2.1",
+    "tsx": "^4.19.4",
+    "typescript": "5.9.2"
+  }
+}
