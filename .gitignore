@@ -17,3 +17,5 @@ certs/
 
 # Raw MQTT recordings
 recordings/
+
+.vscode
