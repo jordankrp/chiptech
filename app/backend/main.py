@@ -9,22 +9,21 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 
 from broker import Broker, load_config
 from factory import StateMessage, TelemetryMessage, validate_start_command
+from store import Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("backend")
 
 PUSH_INTERVAL_S = 1.0
 
-# Latest known view of every machine, keyed "line8/die-saw".
-# TODO(next step): this holds no history, so it cannot feed a windowed OEE calculation.
-machines: dict[str, dict] = {}
+store = Store()
 clients: set[WebSocket] = set()
 
 # Optional raw recording: RECORD_PATH=recordings/x.jsonl appends every message we receive
@@ -35,7 +34,7 @@ recording = open(RECORD_PATH, "a", buffering=1) if RECORD_PATH else None  # line
 
 def record(topic: str, data: dict, direction: str) -> None:
     if recording:
-        rx = datetime.now(timezone.utc).isoformat()
+        rx = datetime.now(UTC).isoformat()
         recording.write(json.dumps({"rx": rx, "dir": direction, "topic": topic, "data": data}) + "\n")
 
 
@@ -43,25 +42,18 @@ def on_message(topic: str, data: dict) -> None:
     """Called by the broker for every MQTT message. Raising here drops just this message."""
     record(topic, data, "in")  # before validation, so malformed messages are kept too
     if topic.endswith("/state"):
-        msg = StateMessage.model_validate(data)
-        update = {"state": msg.state, "stateSince": msg.timestamp}
+        store.add_state(StateMessage.model_validate(data), datetime.now(UTC))
     elif topic.endswith("/telemetry"):
-        msg = TelemetryMessage.model_validate(data)
-        update = {"sensors": msg.sensors, "telemetryAt": msg.timestamp}
-    else:
-        return
-
-    machine = machines.setdefault(
-        f"{msg.lineId}/{msg.machineType}",
-        {"lineId": msg.lineId, "machineType": msg.machineType, "state": None, "sensors": {}},
-    )
-    machine.update(update, lastSeen=datetime.now(timezone.utc))
+        store.add_telemetry(TelemetryMessage.model_validate(data), datetime.now(UTC))
 
 
 def snapshot() -> dict:
+    now = datetime.now(UTC)
     return jsonable_encoder({
         "mqttConnected": broker.connected,
-        "machines": sorted(machines.values(), key=lambda m: (m["lineId"], m["machineType"])),
+        "generatedAt": now,
+        "windowSeconds": store.window.total_seconds(),
+        "lines": store.snapshot(now),  # worst OEE first
     })
 
 
@@ -96,7 +88,10 @@ app = FastAPI(title="ChipTech Factory API", lifespan=lifespan)
 
 @app.get("/health")
 def health():
-    return {"mqttConnected": broker.connected, "machines": len(machines)}
+    return {
+        "mqttConnected": broker.connected,
+        "machines": sum(len(line) for line in store.lines.values()),
+    }
 
 
 @app.get("/api/machines")

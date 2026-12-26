@@ -26,7 +26,7 @@ class Sample(BaseModel):
     throughput: float  # cycles/hour
 
 
-class MachineOEE(BaseModel):
+class MachineMetrics(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     availability: float | None  # None = no scheduled (non-"off") time known in the window
@@ -38,7 +38,7 @@ class MachineOEE(BaseModel):
     bad: int  # running -> fault transitions in the window
 
 
-class LineOEE(BaseModel):
+class LineMetrics(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     availability: float | None  # min across the 5 machines
@@ -110,7 +110,7 @@ def machine_oee(
     samples: list[Sample],
     now: datetime,
     window: timedelta = WINDOW,
-) -> MachineOEE:
+) -> MachineMetrics:
     """OEE for one machine over [now - window, now]."""
     start = now - window
     durations = state_durations(states, start, now)
@@ -123,7 +123,7 @@ def machine_oee(
     oee = A * P * Q if A is not None and P is not None and Q is not None else None
     coverage = sum(durations.values()) / window.total_seconds()
 
-    return MachineOEE(
+    return MachineMetrics(
         availability=A,
         performance=P,
         quality=Q,
@@ -134,7 +134,7 @@ def machine_oee(
     )
 
 
-def line_oee(machines: dict[str, MachineOEE]) -> LineOEE:
+def line_oee(machines: dict[str, MachineMetrics]) -> LineMetrics:
     """Roll five machines up to one line figure."""
     missing = [t for t in MACHINE_TYPES if t not in machines]
 
@@ -152,7 +152,7 @@ def line_oee(machines: dict[str, MachineOEE]) -> LineOEE:
 
     coverage = 0.0 if missing else min(m.coverage for m in machines.values())
 
-    return LineOEE(
+    return LineMetrics(
         availability=A,
         performance=P,
         quality=Q,
