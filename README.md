@@ -1,45 +1,39 @@
-# ChipTech OEE Starter
+# ChipTech Factory Control — Line 8
 
-Connection scaffolding for the ChipTech factory assignment. It connects to the Virtual
-Factory over MQTT with your certificates and prints incoming messages, so you can spend
-your time on OEE, the dashboard and the controls instead of on TLS plumbing.
+## Who this is for
 
-Everything here is a starting point, not a constraint — restructure, rename or delete
-any of it, or start from scratch in another stack if you prefer.
+The shift supervisor. The UI screen shows which line needs
+attention right now and why. Lines are sorted by worst OEE first, the machines that are down
+or silent are named with how long and numbers we can't trust yet (warming up, stale) are
+greyed out instead of looking healthy. For our own line (line 8) the operator can also
+adjust machine settings and see the before/after OEE.
 
-## Setup
 
-1. **Certificates** — put your three files in `certs/` (see `certs/README.md`).
-2. **Your line** — set `mqtt.clientId` in `config.json` to your assigned line id, e.g. `"line3"`.
-   This is also the only line you may send commands to.
-3. **Install and run:**
+## Running it
+
+Requires Python 3.14 and [uv](https://docs.astral.sh/uv/). Certificates go in `certs/`
+(never commit `certs/private.pem.key`), and `config.json` holds the broker endpoint and
+client id `line8`.
 
 ```bash
-npm install
-npm run dev
+cd app/backend
+uv run uvicorn main:app                                        # dashboard at http://localhost:8000
+RECORD_PATH=recordings/baseline.jsonl uv run uvicorn main:app  # same, also records raw messages
+uv run pytest                                                  # tests, no broker needed
+uv run python analyze.py --compare                             # before/after analysis of a recording
 ```
 
-You should see state and telemetry messages from all 12 production lines within a few seconds.
+Only one connection per client id is allowed: a second running instance kicks the first.
 
-## What's here
+## Layout
 
-| File | Purpose |
+| Path | Purpose |
 | --- | --- |
-| `src/config.ts` | Loads `config.json`, resolves certificate paths |
-| `src/mqtt/client.ts` | AWS IoT MQTT client: connect, subscribe, publish, reconnect-safe |
-| `src/types.ts` | Wire format of the `state` and `telemetry` messages, and the command payload |
-| `src/main.ts` | Smoke test — connects, subscribes, prints what arrives |
-
-## Two gotchas that cost people time
-
-- **One connection per client id.** Your certificate is bound to your line id, and a
-  second connection with the same id kicks the first. If you see a reconnect loop,
-  something else is already connected as you (an old terminal, a hot-reloading dev server).
-- **Only these two subscribe filters are permitted:** `factory/+/+/state` and
-  `factory/+/+/telemetry`. A broader wildcard like `factory/#` is refused by the broker
-  policy and closes your connection — which looks exactly like a broken certificate.
-
-## Where to go next
-
-Read the assignment for what to build. The factory reference documents every topic,
-sensor field, parameter and valid range you need.
+| `app/backend/factory.py` | Machine types, states, ideal throughput, parameter ranges, message models |
+| `app/backend/oee.py` | Pure OEE calculation (availability, performance, quality) per machine and line |
+| `app/backend/store.py` | Bounded per-machine history, staleness, snapshots sorted worst first |
+| `app/backend/broker.py` | MQTT over mTLS: subscribe, reconnect, publish restricted to line 8 |
+| `app/backend/main.py` | FastAPI app: WebSocket push every second, command endpoint, serves the frontend |
+| `app/backend/analyze.py` | Offline analysis of recordings: baseline ranking and before/after per command |
+| `app/frontend/index.html` | The supervisor dashboard |
+| `src/` | Original TypeScript starter, kept for reference |
