@@ -5,7 +5,7 @@
 The shift supervisor. The UI screen shows which line needs
 attention right now and why. Lines are sorted by worst OEE first, the machines that are down
 or silent are named with how long and numbers we can't trust yet (warming up, stale) are
-greyed out instead of looking healthy. For our own line (line 8) the operator can also
+greyed out instead of looking healthy. For our own line (line 8) the supervisor can also
 adjust machine settings and see the before/after OEE.
 
 
@@ -20,7 +20,7 @@ cd app/backend
 uv run uvicorn main:app                                        # dashboard at http://localhost:8000
 RECORD_PATH=recordings/baseline.jsonl uv run uvicorn main:app  # same, also records raw messages
 uv run pytest                                                  # tests, no broker needed
-uv run python analyze.py --compare                             # before/after analysis of a recording
+uv run python analyze.py recordings/baseline.jsonl --compare  # before/after analysis of a recording
 ```
 
 Only one connection per client id is allowed: a second running instance kicks the first.
