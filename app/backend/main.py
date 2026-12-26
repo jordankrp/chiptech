@@ -1,6 +1,6 @@
 """Wiring: MQTT in -> in-memory store -> WebSocket out, plus the command endpoint.
 
-Run from this folder:  uv run uvicorn main:app --reload
+Run from this folder:  uv run uvicorn main:app
 (Only one process may hold the line8 client id: a second one kicks the first.)
 """
 
@@ -9,7 +9,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -17,13 +17,15 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 
 from broker import Broker, load_config
-from factory import StateMessage, TelemetryMessage, validate_start_command
-from store import Store
+from commands import Command, check_accepted, fleet_oee, summarize
+from factory import MACHINE_TYPES, PARAM_RANGES, StateMessage, TelemetryMessage, validate_start_command
+from store import LineStatus, Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("backend")
 
 PUSH_INTERVAL_S = 1.0
+BEFORE = timedelta(seconds=60)  # sensor readings before a command, to compare against after
 
 store = Store()
 clients: set[WebSocket] = set()
@@ -40,6 +42,51 @@ def record(topic: str, data: dict, direction: str) -> None:
         recording.write(json.dumps({"rx": rx, "dir": direction, "topic": topic, "data": data}) + "\n")
 
 
+# The last command sent to each of our machines, kept on disk so a restart doesn't lose the
+# before/after comparison or the values to pre-fill the form with.
+COMMANDS_PATH = Path(__file__).resolve().parent / "recordings" / "commands.json"
+
+
+def load_commands() -> dict[str, Command]:
+    if not COMMANDS_PATH.exists():
+        return {}
+    data = json.loads(COMMANDS_PATH.read_text())
+    return {machine_type: Command.model_validate(c) for machine_type, c in data.items()}
+
+
+def save_commands() -> None:
+    COMMANDS_PATH.parent.mkdir(exist_ok=True)
+    COMMANDS_PATH.write_text(json.dumps({t: c.model_dump(mode="json") for t, c in commands.items()}, indent=1))
+
+
+commands = load_commands()
+
+
+def our_readings(machine_type: str):
+    machine = store.lines.get(broker.line_id, {}).get(machine_type)
+    return list(machine.readings) if machine else []
+
+
+def line_oees(lines: list[LineStatus]) -> dict[str, float | None]:
+    return {line.line_id: line.metrics.oee for line in lines}
+
+
+def command_statuses(lines: list[LineStatus], now: datetime) -> list[dict]:
+    """Each command with its acceptance (decided from telemetry, then frozen) and OEE now."""
+    oees = line_oees(lines)
+    changed = False
+    for command in commands.values():
+        if command.accepted is None:
+            command.accepted, command.evidence = check_accepted(command, our_readings(command.machine_type), now)
+            changed |= command.accepted is not None
+    if changed:
+        save_commands()
+    return [
+        {**command.model_dump(), "line_oee_now": oees.get(broker.line_id), "fleet_oee_now": fleet_oee(oees, broker.line_id)}
+        for command in sorted(commands.values(), key=lambda c: MACHINE_TYPES.index(c.machine_type))
+    ]
+
+
 def on_message(topic: str, data: dict) -> None:
     """Called by the broker for every MQTT message. Raising here drops just this message."""
     record(topic, data, "in")  # before validation, so malformed messages are kept too
@@ -51,11 +98,13 @@ def on_message(topic: str, data: dict) -> None:
 
 def snapshot() -> dict:
     now = datetime.now(UTC)
+    lines = store.snapshot(now)  # worst OEE first
     return jsonable_encoder({
         "mqttConnected": broker.connected,
         "generatedAt": now,
         "windowSeconds": store.window.total_seconds(),
-        "lines": store.snapshot(now),  # worst OEE first
+        "lines": lines,
+        "commands": command_statuses(lines, now),
     })
 
 
@@ -101,6 +150,12 @@ def get_machines():
     return snapshot()
 
 
+@app.get("/api/parameters")
+def get_parameters():
+    """What the settings form needs: our line, its machines and each parameter's valid range."""
+    return {"lineId": broker.line_id, "machineTypes": MACHINE_TYPES, "ranges": PARAM_RANGES}
+
+
 @app.post("/api/machines/{machine_type}/start")
 async def start_machine(machine_type: str, params: dict):
     """Send cmd/start with new parameters to a machine on our own line."""
@@ -109,11 +164,19 @@ async def start_machine(machine_type: str, params: dict):
     except ValueError as error:
         raise HTTPException(422, str(error))
     topic = f"factory/{broker.line_id}/{machine_type}/cmd/start"
+    now = datetime.now(UTC)
+    oees = line_oees(store.snapshot(now))
+    before = summarize(machine_type, [r for r in our_readings(machine_type) if r.at >= now - BEFORE])
     try:
         await broker.publish(topic, payload)
     except ConnectionError as error:
         raise HTTPException(503, str(error))
     record(topic, payload, "out")
+    commands[machine_type] = Command(
+        machine_type=machine_type, params=payload, sent_at=now, before=before,
+        line_oee_before=oees.get(broker.line_id), fleet_oee_before=fleet_oee(oees, broker.line_id),
+    )
+    save_commands()
     log.info("command %s %s", topic, payload)
     return {"topic": topic, "payload": payload, "status": "sent"}
 

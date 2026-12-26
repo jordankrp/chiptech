@@ -32,6 +32,20 @@
   .trust { color: #f0b429; font-size: .9rem; }
   tr.detail td { background: #181818; font-size: .9rem; }
   tr.detail table td, tr.detail table th { border-bottom: 1px solid #222; padding: .3rem .6rem; }
+  .change { display: block; font-size: .85rem; color: #9ab; margin-top: .2rem; }
+  details#controls { margin: 1rem; background: #181818; border: 1px solid #2a2a2a; border-radius: .4rem; }
+  details#controls > summary { cursor: pointer; padding: .7rem 1rem; font-weight: 600; }
+  #forms { display: grid; grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); gap: 1rem; padding: 0 1rem 1rem; }
+  #forms form { background: #111; border: 1px solid #2a2a2a; border-radius: .4rem; padding: .7rem; }
+  #forms h3 { margin: 0 0 .5rem; font-size: 1rem; }
+  #forms label { display: flex; justify-content: space-between; gap: .5rem; margin: .3rem 0; font-size: .9rem; }
+  #forms label small { color: #888; }
+  #forms input { width: 6.5rem; background: #222; color: #eee; border: 1px solid #444; border-radius: .25rem; padding: .15rem .3rem; }
+  #forms input:invalid { border-color: #ff6b6b; }
+  #forms button { margin-top: .4rem; padding: .3rem .9rem; font-weight: 600; cursor: pointer; }
+  .cmd { font-size: .85rem; margin-top: .5rem; line-height: 1.5; }
+  .cmd .step { display: block; }
+  .good { color: #5fd38d; } .neutral { color: #aaa; } .failed { color: #ff6b6b; } .pending { color: #f0b429; }
 </style>
 </head>
 <body>
@@ -48,6 +62,10 @@
   </thead>
   <tbody id="lines"><tr><td colspan="7">Waiting for data…</td></tr></tbody>
 </table>
+<details id="controls">
+  <summary>Tune line 8 settings: each change shows sent → accepted → effect on line 8's OEE</summary>
+  <div id="forms">Loading parameters…</div>
+</details>
 
 <script>
 const OUR_LINE = "line8";
@@ -113,6 +131,122 @@ function detail(line, now) {
         <th class="num">Quality</th><th class="num">Good / bad</th><th>Last heard</th></tr>${rows}</table></td></tr>`;
 }
 
+// --- Line 8 settings ----------------------------------------------------------------------------
+
+const MOVED = 0.02;  // line OEE change, net of the other lines, that counts as a real effect
+let params = null;
+let prefilled = false;
+const sendResult = {};  // machine type -> {ok, text} from the last click, until the snapshot takes over
+
+const clock = (iso) => new Date(iso).toLocaleTimeString();
+const points = (v) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}`;
+
+function buildForms() {
+  document.getElementById("forms").innerHTML = params.machineTypes.map((type) => `
+    <form data-machine="${type}">
+      <h3>${type}</h3>
+      ${Object.entries(params.ranges[type]).map(([name, [lo, hi]]) => `
+        <label>${name} <small>${lo}–${hi}</small>
+          <input type="number" name="${name}" min="${lo}" max="${hi}" step="any" required value="${(lo + hi) / 2}"></label>`).join("")}
+      <button type="submit">Send to ${params.lineId}</button>
+      <div class="cmd" id="cmd-${type}"></div>
+    </form>`).join("");
+}
+
+function prefill(commands) {
+  if (prefilled || !params) return;
+  for (const c of commands) {
+    const form = document.querySelector(`form[data-machine="${c.machine_type}"]`);
+    for (const [name, value] of Object.entries(c.params)) if (form.elements[name]) form.elements[name].value = value;
+  }
+  prefilled = true;
+}
+
+function laterCommand(c, commands, windowSeconds) {
+  const sent = new Date(c.sent_at);
+  return commands.some((o) => o !== c && new Date(o.sent_at) > sent && (new Date(o.sent_at) - sent) / 1000 < windowSeconds);
+}
+
+function effect(c, now, windowSeconds, commands) {
+  const elapsed = secondsBetween(c.sent_at, now);
+  if (c.line_oee_before === null || c.line_oee_now === null) return `<span class="step neutral">Line OEE: not available yet</span>`;
+  const lineDelta = c.line_oee_now - c.line_oee_before;
+  const fleetDelta = c.fleet_oee_before !== null && c.fleet_oee_now !== null ? c.fleet_oee_now - c.fleet_oee_before : 0;
+  const net = lineDelta - fleetDelta;
+  const text = `Line OEE ${pct(c.line_oee_before)} → ${pct(c.line_oee_now)} (${points(lineDelta)} pts, other lines ${points(fleetDelta)})`;
+  const overlap = laterCommand(c, commands, windowSeconds) ? " · overlaps a later change" : "";
+  if (elapsed < windowSeconds) {
+    return `<span class="step pending">Measuring ${duration(elapsed)} of ${duration(windowSeconds)}: ${text}${overlap}</span>`;
+  }
+  const [cls, verdict] = net > MOVED ? ["good", "improved"] : net < -MOVED ? ["failed", "got worse"] : ["neutral", "no clear change"];
+  return `<span class="step ${cls}">${verdict}: ${text}${overlap}</span>`;
+}
+
+function commandStatus(c, now, windowSeconds, commands) {
+  const values = Object.entries(c.params).map(([k, v]) => `${k} ${v}`).join(", ");
+  const sent = `<span class="step">Sent ${clock(c.sent_at)} (${duration(secondsBetween(c.sent_at, now))} ago): ${values}</span>`;
+  const accepted = c.accepted === null ? `<span class="step pending">Waiting for telemetry to confirm…</span>`
+    : c.accepted ? `<span class="step good">Accepted ✓ ${c.evidence}</span>`
+    : `<span class="step pending">Not confirmed: ${c.evidence}</span>`;
+  return sent + accepted + effect(c, now, windowSeconds, commands);
+}
+
+function renderControls(now) {
+  if (!params) return;
+  const byType = Object.fromEntries(latest.commands.map((c) => [c.machine_type, c]));
+  for (const type of params.machineTypes) {
+    const result = sendResult[type];
+    const failure = result && !result.ok ? `<span class="step failed">${result.text}</span>` : "";
+    const pending = result && result.ok === null ? `<span class="step pending">${result.text}</span>` : "";
+    const c = byType[type];
+    document.getElementById(`cmd-${type}`).innerHTML =
+      failure + pending + (c ? commandStatus(c, now, latest.windowSeconds, latest.commands) : `<span class="step neutral">No change sent yet</span>`);
+  }
+}
+
+function lastChange(now) {
+  if (!latest.commands.length) return "";
+  const c = latest.commands.reduce((a, b) => (new Date(b.sent_at) > new Date(a.sent_at) ? b : a));
+  const elapsed = secondsBetween(c.sent_at, now);
+  const delta = c.line_oee_before !== null && c.line_oee_now !== null
+    ? ` · OEE ${pct(c.line_oee_before)} → ${pct(c.line_oee_now)} (${points(c.line_oee_now - c.line_oee_before)} pts)` : "";
+  const measuring = elapsed < latest.windowSeconds ? " · measuring" : "";
+  return `<span class="change">last change: ${c.machine_type} ${duration(elapsed)} ago${delta}${measuring}</span>`;
+}
+
+async function send(form) {
+  const type = form.dataset.machine;
+  const body = Object.fromEntries([...form.elements].filter((e) => e.name).map((e) => [e.name, Number(e.value)]));
+  sendResult[type] = { ok: null, text: "Sending…" };
+  if (latest) render();
+  try {
+    const response = await fetch(`/api/machines/${type}/start`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (response.ok) {
+      delete sendResult[type];
+    } else {
+      const detail = (await response.json().catch(() => ({}))).detail ?? response.statusText;
+      const reason = response.status === 503 ? "factory disconnected" : response.status === 422 ? "rejected" : `error ${response.status}`;
+      sendResult[type] = { ok: false, text: `Not sent (${reason}): ${typeof detail === "string" ? detail : JSON.stringify(detail)}` };
+    }
+  } catch {
+    sendResult[type] = { ok: false, text: "Not sent: backend unreachable" };
+  }
+  if (latest) render();
+}
+
+document.getElementById("forms").addEventListener("submit", (event) => {
+  event.preventDefault();
+  send(event.target);
+});
+
+fetch("/api/parameters").then((r) => r.json()).then((p) => {
+  params = p;
+  buildForms();
+  if (latest) { prefill(latest.commands); render(); }
+});
+
 function render() {
   if (!latest) return;
   const now = latest.generatedAt;
@@ -128,7 +262,7 @@ function render() {
     if (line === worst) classes.push("worst");
     if (line.stale || line.metrics.coverage < 0.999) classes.push("untrusted");
     const row = `<tr class="${classes.join(" ")}" data-line="${line.line_id}">
-      <td>${line.line_id}${line.line_id === OUR_LINE ? '<span class="tag">our line</span>' : ""}</td>
+      <td>${line.line_id}${line.line_id === OUR_LINE ? '<span class="tag">our line</span>' + lastChange(now) : ""}</td>
       <td class="num oee">${pct(line.metrics.oee)}</td>
       <td class="num">${pct(line.metrics.availability)}</td>
       <td class="num">${pct(line.metrics.performance)}</td>
@@ -137,6 +271,8 @@ function render() {
       <td>${trust(line)}</td></tr>`;
     return expanded.has(line.line_id) ? row + detail(line, now) : row;
   }).join("");
+  prefill(latest.commands);
+  renderControls(now);
   document.getElementById("banner").innerHTML = latest.mqttConnected ? "" :
     '<div class="banner bad">Backend has lost the factory connection: numbers are frozen and will go stale.</div>';
 }

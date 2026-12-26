@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 from pydantic import BaseModel, Field
 
+from commands import Reading
 from factory import MACHINE_TYPES, MachineState, MachineType, StateMessage, TelemetryMessage
 from oee import WINDOW, LineMetrics, MachineMetrics, Sample, StateEvent, line_oee, machine_oee
 
@@ -26,6 +27,7 @@ class Machine(BaseModel):
     last_seen: datetime | None = None  # our clock: when we last heard from it at all
     states: deque[StateEvent] = Field(default_factory=deque)  # sorted by `at`
     samples: deque[Sample] = Field(default_factory=deque)  # sorted by `at`
+    readings: deque[Reading] = Field(default_factory=deque)  # all sensors, by our receive time
 
 
 class MachineStatus(BaseModel):
@@ -52,6 +54,8 @@ def trim(machine: Machine, cutoff: datetime) -> None:
         machine.states.popleft()
     while machine.samples and machine.samples[0].at < cutoff:
         machine.samples.popleft()
+    while machine.readings and machine.readings[0].at < cutoff:
+        machine.readings.popleft()
 
 
 def insert_sorted(history: deque, item) -> bool:
@@ -96,8 +100,10 @@ class Store:
     def add_telemetry(self, msg: TelemetryMessage, received_at: datetime) -> None:
         machine = self.machine(msg.lineId, msg.machineType)
         sample = Sample(at=msg.timestamp, throughput=msg.sensors.get("throughput", 0.0))
-        if insert_sorted(machine.samples, sample) and machine.samples[-1] is sample:
-            machine.sensors = msg.sensors
+        if insert_sorted(machine.samples, sample):
+            machine.readings.append(Reading(at=received_at, sensors=msg.sensors))
+            if machine.samples[-1] is sample:
+                machine.sensors = msg.sensors
         machine.last_seen = received_at
         trim(machine, received_at - self.keep)
 
