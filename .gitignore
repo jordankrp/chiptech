@@ -19,3 +19,5 @@ certs/
 recordings/
 
 .vscode
+
+__pycache__/

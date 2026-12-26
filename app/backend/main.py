@@ -10,9 +10,11 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
+from fastapi.staticfiles import StaticFiles
 
 from broker import Broker, load_config
 from factory import StateMessage, TelemetryMessage, validate_start_command
@@ -126,3 +128,8 @@ async def websocket(ws: WebSocket):
             await ws.receive_text()  # we don't expect input; this just detects disconnect
     except WebSocketDisconnect:
         clients.discard(ws)
+
+
+# The dashboard: plain static files, mounted last so the API and /ws routes above take precedence.
+FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
+app.mount("/", StaticFiles(directory=FRONTEND, html=True), name="frontend")

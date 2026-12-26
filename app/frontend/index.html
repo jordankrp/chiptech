@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Building 7 — Line status</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+  header { display: flex; gap: 1rem; align-items: center; padding: .75rem 1rem; background: #1c1c1c; }
+  h1 { font-size: 1.2rem; margin: 0; flex: 1; }
+  .pill { padding: .2rem .6rem; border-radius: 1rem; font-weight: 600; }
+  .ok { background: #1f6f3a; } .warn { background: #8a6a00; } .bad { background: #9b1c1c; }
+  .banner { padding: .6rem 1rem; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: .5rem .75rem; text-align: left; border-bottom: 1px solid #2a2a2a; }
+  th { color: #999; font-weight: 500; font-size: .85rem; }
+  tr.line { cursor: pointer; font-size: 1.15rem; }
+  tr.line:hover { background: #1a1a1a; }
+  tr.worst { background: #3a1212; }
+  tr.untrusted td.num { color: #777; }
+  td.num { font-variant-numeric: tabular-nums; text-align: right; }
+  .oee { font-size: 1.5rem; font-weight: 700; }
+  .tag { font-size: .75rem; background: #2d4f7c; padding: .1rem .4rem; border-radius: .3rem; margin-left: .4rem; }
+  .issue { display: inline-block; margin-right: .8rem; }
+  .fault, .emergency-stop { color: #ff6b6b; font-weight: 600; }
+  .maintenance { color: #f0b429; font-weight: 600; }
+  .silent { color: #aaa; font-style: italic; }
+  .trust { color: #f0b429; font-size: .9rem; }
+  tr.detail td { background: #181818; font-size: .9rem; }
+  tr.detail table td, tr.detail table th { border-bottom: 1px solid #222; padding: .3rem .6rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Building 7 — which line needs attention (OEE, last <span id="window">5</span> min)</h1>
+  <span id="updated"></span>
+  <span id="status" class="pill bad">Connecting…</span>
+</header>
+<div id="banner"></div>
+<table>
+  <thead>
+    <tr><th>Line</th><th class="num">OEE</th><th class="num">Avail.</th><th class="num">Perf.</th>
+        <th class="num">Quality</th><th>Needs attention now</th><th>Data</th></tr>
+  </thead>
+  <tbody id="lines"><tr><td colspan="7">Waiting for data…</td></tr></tbody>
+</table>
+
+<script>
+const OUR_LINE = "line8";
+const DOWN = new Set(["fault", "maintenance", "emergency-stop"]);
+const expanded = new Set();
+let lastMessageAt = 0;
+let latest = null;
+
+const pct = (v) => (v === null || v === undefined ? "—" : `${(v * 100).toFixed(0)}%`);
+const secondsBetween = (from, to) => Math.max(0, (new Date(to) - new Date(from)) / 1000);
+const duration = (s) => (s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`);
+
+function issues(line, now) {
+  const items = [];
+  for (const m of line.machines) {
+    if (m.stale) {
+      items.push(`<span class="issue silent">${m.machine_type}: no data for ${duration(secondsBetween(m.last_seen, now))}</span>`);
+    } else if (DOWN.has(m.state)) {
+      items.push(`<span class="issue ${m.state}">${m.machine_type}: ${m.state} ${duration(secondsBetween(m.state_since, now))}</span>`);
+    }
+  }
+  for (const t of line.metrics.missing) items.push(`<span class="issue silent">${t}: never reported</span>`);
+  return items.join("") || "—";
+}
+
+function trust(line) {
+  const notes = [];
+  if (line.metrics.coverage < 0.999) notes.push(`warming up (${pct(line.metrics.coverage)} of window)`);
+  if (line.stale) notes.push("stale");
+  return notes.length ? `<span class="trust">${notes.join(", ")}</span>` : "ok";
+}
+
+function detail(line, now) {
+  const rows = line.machines.map((m) => `
+    <tr><td>${m.machine_type}</td>
+        <td class="${m.state}">${m.state ?? "unknown"}${m.state_since ? " for " + duration(secondsBetween(m.state_since, now)) : ""}</td>
+        <td class="num">${pct(m.metrics.oee)}</td><td class="num">${pct(m.metrics.availability)}</td>
+        <td class="num">${pct(m.metrics.performance)}</td><td class="num">${pct(m.metrics.quality)}</td>
+        <td class="num">${m.metrics.good} / ${m.metrics.bad}</td>
+        <td>${m.last_seen ? duration(secondsBetween(m.last_seen, now)) + " ago" : "never"}${m.stale ? " ⚠" : ""}</td></tr>`).join("");
+  return `<tr class="detail"><td colspan="7"><table>
+    <tr><th>Machine</th><th>State</th><th class="num">OEE</th><th class="num">Avail.</th><th class="num">Perf.</th>
+        <th class="num">Quality</th><th class="num">Good / bad</th><th>Last heard</th></tr>${rows}</table></td></tr>`;
+}
+
+function render() {
+  if (!latest) return;
+  const now = latest.generatedAt;
+  document.getElementById("window").textContent = Math.round(latest.windowSeconds / 60);
+  const worst = latest.lines.find((l) => l.metrics.oee !== null);
+  document.getElementById("lines").innerHTML = latest.lines.map((line) => {
+    const classes = ["line"];
+    if (line === worst) classes.push("worst");
+    if (line.stale || line.metrics.coverage < 0.999) classes.push("untrusted");
+    const row = `<tr class="${classes.join(" ")}" data-line="${line.line_id}">
+      <td>${line.line_id}${line.line_id === OUR_LINE ? '<span class="tag">our line</span>' : ""}</td>
+      <td class="num oee">${pct(line.metrics.oee)}</td>
+      <td class="num">${pct(line.metrics.availability)}</td>
+      <td class="num">${pct(line.metrics.performance)}</td>
+      <td class="num">${pct(line.metrics.quality)}</td>
+      <td>${issues(line, now)}</td>
+      <td>${trust(line)}</td></tr>`;
+    return expanded.has(line.line_id) ? row + detail(line, now) : row;
+  }).join("");
+  document.getElementById("banner").innerHTML = latest.mqttConnected ? "" :
+    '<div class="banner bad">Backend has lost the factory connection: numbers are frozen and will go stale.</div>';
+}
+
+function updateStatus() {
+  const age = (Date.now() - lastMessageAt) / 1000;
+  const status = document.getElementById("status");
+  document.getElementById("updated").textContent = lastMessageAt ? `updated ${duration(age)} ago` : "";
+  if (!lastMessageAt || age > 5) {
+    status.className = "pill bad"; status.textContent = "No live data";
+  } else if (latest && !latest.mqttConnected) {
+    status.className = "pill warn"; status.textContent = "Factory disconnected";
+  } else {
+    status.className = "pill ok"; status.textContent = "Live";
+  }
+}
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = (event) => {
+    latest = JSON.parse(event.data).data;
+    lastMessageAt = Date.now();
+    render();
+  };
+  ws.onclose = () => setTimeout(connect, 2000);
+}
+
+document.getElementById("lines").addEventListener("click", (event) => {
+  const row = event.target.closest("tr.line");
+  if (!row) return;
+  const id = row.dataset.line;
+  expanded.has(id) ? expanded.delete(id) : expanded.add(id);
+  render();
+});
+
+setInterval(updateStatus, 1000);
+connect();
+</script>
+</body>
+</html>
