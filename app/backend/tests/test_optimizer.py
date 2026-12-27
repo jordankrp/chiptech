@@ -227,3 +227,51 @@ def test_search_nothing_improves_any_parameter():
     assert search.done
     assert search.best == MIDPOINTS
     assert rounds == 16
+
+
+def converged_at_band_edge() -> Search:
+    search = Search.begin("die-saw", {"rpm": (15000.0, 30000.0)}, {"rpm": 22500.0})
+    results = {22500.0: 0.80, 26250.0: 0.70, 18750.0: 0.90, 15000.0: 0.70,
+               20625.0: 0.90, 16875.0: 0.80, 19687.5: 0.90, 17812.5: 0.90}
+    while (trial := search.next_trial(1)) is not None and not trial.centring:
+        search.report(score(results.get(trial.params["rpm"], 0.80)))
+    return search
+
+
+# --- Search: centring ---------------------------------------------------------------------------
+
+def test_search_converged_at_edge_of_good_band():
+    # Given
+    search = converged_at_band_edge()
+
+    # When
+    trial = search.pending
+
+    # Then
+    assert search.best["rpm"] == 18750.0
+    assert trial.centring
+    assert trial.params["rpm"] == (17812.5 + 20625.0) / 2
+
+
+def test_search_centre_of_band_as_good():
+    # Given
+    search = converged_at_band_edge()
+
+    # When
+    search.report(score(0.90))
+
+    # Then
+    assert search.best["rpm"] == (17812.5 + 20625.0) / 2
+    assert search.next_trial(2) is None
+
+
+def test_search_centre_of_band_worse():
+    # Given
+    search = converged_at_band_edge()
+
+    # When
+    search.report(score(0.80))
+
+    # Then
+    assert search.best["rpm"] == 18750.0
+    assert search.next_trial(2) is None

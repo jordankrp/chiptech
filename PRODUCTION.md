@@ -27,7 +27,7 @@ holding a command until a faulted machine is running again.
 
 **5. Failure containment.**
 *Built:* a bad message is logged and dropped, not fatal; an optimizer error stops only the
-optimizer. *Gap:* an error while building the snapshot stops the dashboard updates.
+optimizer; an error while building a snapshot is logged and that second skipped.
 
 **6. Resource bounds.**
 *Built:* history per machine capped at the window plus one minute. *Gap:* the raw

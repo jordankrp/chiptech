@@ -7,7 +7,11 @@ Strategy: one coordinate search per machine, all five run in parallel rounds.
   move on. A better value is kept and the same direction tried again.
 - A parameter that changes nothing in either direction at the first step is skipped from then
   on (the factory reference says not to assume a parameter responds at all).
-- Done when every parameter is below MIN_STEP or skipped. The best settings are then sent.
+- Then, per parameter, move to the centre of its "good band" (the values measured within
+  MIN_GAIN of the best) and confirm it there. The live factory turned out to respond in steps
+  (about 74% / 83% / 93% speed), and the search otherwise ends on the first good value it
+  found, which can sit right at the edge of the band where a small drift drops a level.
+- Done when every parameter is centred, below MIN_STEP or skipped. The best settings are then sent.
 
 Score per machine: performance x quality x availability, where availability only counts
 faults and emergency stops. Scheduled maintenance runs on a fixed timer whatever the settings,
@@ -69,6 +73,7 @@ class Trial(BaseModel):
     change: str
     score: Score | None = None
     outcome: str = "measuring"
+    centring: bool = False  # a move to the centre of the parameter's good band
 
 
 class Search(BaseModel):
@@ -85,6 +90,8 @@ class Search(BaseModel):
     improved: bool = False  # the current parameter already improved: don't step back where we came from
     first_deltas: dict[str, list[float]] = Field(default_factory=dict)
     inert: list[str] = Field(default_factory=list)
+    centres: dict[str, float | None] | None = None  # worked out once, when the search proper ends
+    centred: list[str] = Field(default_factory=list)  # parameters already offered a centring trial
     pending: Trial | None = None
     retries: int = 0
     history: list[Trial] = Field(default_factory=list)
@@ -122,8 +129,33 @@ class Search(BaseModel):
             self.pending = Trial(round=round_, params={**self.best, name: value}, param=name,
                                  change=f"{name} {self.best[name]:g} → {value:g}")
             return self.pending
+        return self.next_centring(round_)
+
+    def next_centring(self, round_: int) -> Trial | None:
+        if self.centres is None:  # all at once: a kept centring trial changes `best` for the rest
+            self.centres = {name: self.band_centre(name) for name in self.ranges if name not in self.inert}
+        for name, centre in self.centres.items():
+            if name in self.centred:
+                continue
+            self.centred.append(name)
+            lo, hi = self.ranges[name]
+            if centre is not None and abs(centre - self.best[name]) > MIN_STEP * (hi - lo) / 2:
+                self.pending = Trial(round=round_, params={**self.best, name: centre}, param=name, centring=True,
+                                     change=f"{name} {self.best[name]:g} → {centre:g} (centre of good band)")
+                return self.pending
         self.done = True
         return None
+
+    def band_centre(self, name: str) -> float | None:
+        """Middle of the values of `name` that scored within MIN_GAIN of the best, measured with
+        every other parameter at its current best value."""
+        others = {k: v for k, v in self.best.items() if k != name}
+        good = [
+            t.params[name] for t in self.history
+            if t.score and t.score.value >= self.best_score - MIN_GAIN
+            and all(t.params.get(k) == v for k, v in others.items())
+        ]
+        return round((min(good) + max(good)) / 2, 3) if good else None
 
     def report(self, score: Score | None) -> None:
         trial = self.pending
@@ -134,7 +166,8 @@ class Search(BaseModel):
                 return
             trial.outcome = "too little data, skipped"
             self._finish(trial)
-            self._direction_failed(trial.param)
+            if not trial.centring:
+                self._direction_failed(trial.param)
             return
         trial.score = score
         if trial.param is None:
@@ -143,6 +176,14 @@ class Search(BaseModel):
             self._finish(trial)
             return
         name, delta = trial.param, score.value - self.best_score
+        if trial.centring:
+            if delta >= -MIN_GAIN:
+                self.best, self.best_score = dict(trial.params), max(self.best_score, score.value)
+                trial.outcome = f"as good at the centre ({delta * 100:+.1f} pts), kept"
+            else:
+                trial.outcome = f"worse at the centre ({delta * 100:+.1f} pts), edge value kept"
+            self._finish(trial)
+            return
         if self.steps[name] == FIRST_STEP:
             self.first_deltas.setdefault(name, []).append(delta)
         if delta > MIN_GAIN:
@@ -162,8 +203,6 @@ class Search(BaseModel):
     def _finish(self, trial: Trial) -> None:
         self.pending, self.retries = None, 0
         self.history.append(trial)
-        if self.best_score is not None and not self.active():
-            self.done = True
 
     def _next_param(self) -> None:
         self.param_index += 1

@@ -128,7 +128,11 @@ async def push_loop() -> None:
     """Push one snapshot per second to every browser, decoupled from the MQTT message rate."""
     while True:
         await asyncio.sleep(PUSH_INTERVAL_S)
-        data = snapshot()
+        try:
+            data = snapshot()
+        except Exception:  # skip this second, keep the loop alive; the browser shows "No live data" if it persists
+            log.exception("snapshot failed")
+            continue
         for ws in list(clients):
             try:
                 await ws.send_json({"type": "snapshot", "data": data})
