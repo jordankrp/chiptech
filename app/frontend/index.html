@@ -77,7 +77,8 @@ let latest = null;
 
 const pct = (v) => (v === null || v === undefined ? "—" : `${(v * 100).toFixed(0)}%`);
 const secondsBetween = (from, to) => Math.max(0, (new Date(to) - new Date(from)) / 1000);
-const duration = (s) => (s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`);
+const duration = (s) => (s < 60 ? `${Math.round(s)}s`
+  : s < 3600 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
 
 const issue = (cls, text, action) => `<span class="issue ${cls}">${text} <span class="action">${action}</span></span>`;
 
@@ -133,7 +134,7 @@ function detail(line, now) {
 
 // --- Line 8 settings ----------------------------------------------------------------------------
 
-const MOVED = 0.02;  // line OEE change, net of the other lines, that counts as a real effect
+const MOVED = 0.02;  // change in the machine's speed that counts as a real effect
 let params = null;
 let prefilled = false;
 const sendResult = {};  // machine type -> {ok, text} from the last click, until the snapshot takes over
@@ -167,22 +168,34 @@ function laterCommand(c, commands, windowSeconds) {
   return commands.some((o) => o !== c && new Date(o.sent_at) > sent && (new Date(o.sent_at) - sent) / 1000 < windowSeconds);
 }
 
+const FULL = 0.999;
+
+function comparison(c, b, a) {
+  const speed = b.performance !== null && a.performance !== null
+    ? `${c.machine_type} speed ${pct(b.performance)} → ${pct(a.performance)} (${points(a.performance - b.performance)} pts)` : `${c.machine_type} speed: n/a`;
+  const line = b.line_oee !== null && a.line_oee !== null
+    ? `line OEE ${pct(b.line_oee)} → ${pct(a.line_oee)} (${points(a.line_oee - b.line_oee)} pts` +
+      (b.fleet_oee !== null && a.fleet_oee !== null ? `, other lines ${points(a.fleet_oee - b.fleet_oee)})` : ")")
+    : "line OEE: n/a";
+  return `${speed} · ${line}`;
+}
+
 function effect(c, now, windowSeconds, commands) {
-  const elapsed = secondsBetween(c.sent_at, now);
-  if (c.line_oee_before === null || c.line_oee_now === null) return `<span class="step neutral">Line OEE: not available yet</span>`;
-  const lineDelta = c.line_oee_now - c.line_oee_before;
-  const fleetDelta = c.fleet_oee_before !== null && c.fleet_oee_now !== null ? c.fleet_oee_now - c.fleet_oee_before : 0;
-  const net = lineDelta - fleetDelta;
-  const text = `Line OEE ${pct(c.line_oee_before)} → ${pct(c.line_oee_now)} (${points(lineDelta)} pts, other lines ${points(fleetDelta)})`;
+  const b = c.oee_before;
   const overlap = laterCommand(c, commands, windowSeconds) ? " · overlaps a later change" : "";
-  if (c.coverage_before < 0.999) {
-    return `<span class="step neutral">No before/after: the "before" OEE was measured on only ${pct(c.coverage_before)} of a window (backend had just started). ${text}</span>`;
+  if (b.coverage < FULL) {
+    return `<span class="step neutral">No before/after: the "before" was measured on only ${pct(b.coverage)} of a window (backend had just started).</span>`;
   }
-  if (elapsed < windowSeconds) {
-    return `<span class="step pending">Measuring ${duration(elapsed)} of ${duration(windowSeconds)}: ${text}${overlap}</span>`;
+  const elapsed = secondsBetween(c.sent_at, now);
+  if (!c.oee_after) {
+    const live = comparison(c, b, c.oee_now);
+    if (elapsed < windowSeconds) return `<span class="step pending">Measuring ${duration(elapsed)} of ${duration(windowSeconds)}, so far: ${live}${overlap}</span>`;
+    return `<span class="step pending">Waiting for a full window of data to measure "after" (now ${pct(c.oee_now.coverage)}, backend restarted)</span>`;
   }
-  const [cls, verdict] = net > MOVED ? ["good", "improved"] : net < -MOVED ? ["failed", "got worse"] : ["neutral", "no clear change"];
-  return `<span class="step ${cls}">${verdict}: ${text}${overlap}</span>`;
+  const a = c.oee_after;
+  const delta = b.performance !== null && a.performance !== null ? a.performance - b.performance : 0;
+  const [cls, verdict] = delta > MOVED ? ["good", "Faster"] : delta < -MOVED ? ["failed", "Slower"] : ["neutral", "No clear change"];
+  return `<span class="step ${cls}">${verdict}: ${comparison(c, b, a)}${overlap}</span>`;
 }
 
 function commandStatus(c, now, windowSeconds, commands) {
@@ -209,12 +222,12 @@ function renderControls(now) {
 
 function lastChange(now) {
   if (!latest.commands.length) return "";
-  const c = latest.commands.reduce((a, b) => (new Date(b.sent_at) > new Date(a.sent_at) ? b : a));
-  const elapsed = secondsBetween(c.sent_at, now);
-  const delta = c.line_oee_before !== null && c.line_oee_now !== null
-    ? ` · OEE ${pct(c.line_oee_before)} → ${pct(c.line_oee_now)} (${points(c.line_oee_now - c.line_oee_before)} pts)` : "";
-  const measuring = c.coverage_before < 0.999 ? " · no reliable before" : elapsed < latest.windowSeconds ? " · measuring" : "";
-  return `<span class="change">last change: ${c.machine_type} ${duration(elapsed)} ago${delta}${measuring}</span>`;
+  const c = latest.commands.reduce((x, y) => (new Date(y.sent_at) > new Date(x.sent_at) ? y : x));
+  const b = c.oee_before, a = c.oee_after ?? c.oee_now;
+  const speed = b.performance !== null && a.performance !== null
+    ? ` · speed ${pct(b.performance)} → ${pct(a.performance)}` : "";
+  const state = b.coverage < FULL ? " · no reliable before" : c.oee_after ? "" : " · measuring";
+  return `<span class="change">last change: ${c.machine_type} ${duration(secondsBetween(c.sent_at, now))} ago${speed}${state}</span>`;
 }
 
 async function send(form) {

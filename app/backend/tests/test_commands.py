@@ -4,9 +4,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from commands import Command, Reading, check_accepted, fleet_oee, summarize
+from commands import Command, Measurement, Reading, after_is_due, check_accepted, fleet_oee, summarize
 
 SENT = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+WINDOW = timedelta(minutes=5)
 
 
 def at(seconds: float) -> datetime:
@@ -20,10 +21,14 @@ def readings(rpm: float, throughput: float, start: float, count: int = 6, noise:
     ]
 
 
+def measurement(coverage: float = 1.0) -> Measurement:
+    return Measurement(line_oee=0.6, fleet_oee=0.64, performance=0.74, coverage=coverage)
+
+
 def command(before: list[Reading]) -> Command:
     return Command(
         machine_type="die-saw", params={"rpm": 22500}, sent_at=SENT,
-        line_oee_before=0.6, fleet_oee_before=0.64, before=summarize("die-saw", before),
+        signals_before=summarize("die-saw", before), oee_before=measurement(),
     )
 
 
@@ -128,6 +133,53 @@ def test_check_accepted_no_readings_before_command():
     # Then
     assert accepted is False
     assert evidence.startswith("no readings from before")
+
+
+# --- after_is_due -------------------------------------------------------------------------------
+
+def test_after_is_due_window_not_yet_passed():
+    # Given
+    cmd = command([])
+
+    # When
+    due = after_is_due(cmd, now=at(299), window=WINDOW, current=measurement())
+
+    # Then
+    assert due is False
+
+
+def test_after_is_due_window_passed_with_full_data():
+    # Given
+    cmd = command([])
+
+    # When
+    due = after_is_due(cmd, now=at(300), window=WINDOW, current=measurement())
+
+    # Then
+    assert due is True
+
+
+def test_after_is_due_window_passed_while_warming_up_after_restart():
+    # Given
+    cmd = command([])
+
+    # When
+    due = after_is_due(cmd, now=at(600), window=WINDOW, current=measurement(coverage=0.57))
+
+    # Then
+    assert due is False
+
+
+def test_after_is_due_after_already_measured():
+    # Given
+    cmd = command([])
+    cmd.oee_after = measurement()
+
+    # When
+    due = after_is_due(cmd, now=at(900), window=WINDOW, current=measurement())
+
+    # Then
+    assert due is False
 
 
 # --- fleet_oee ----------------------------------------------------------------------------------

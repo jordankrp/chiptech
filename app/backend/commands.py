@@ -19,6 +19,7 @@ SETTLE = timedelta(seconds=10)  # ignore readings right after sending: the machi
 ACCEPT_WINDOW = timedelta(seconds=60)  # how long after settling we look for a shift
 MIN_READINGS = 3  # readings needed on each side to call a shift
 SHIFT_SD = 3.0  # a shift must exceed this many standard deviations of the "before" readings
+FULL_COVERAGE = 0.999  # a measurement is only comparable once every line has a full window of data
 SHIFT_REL = 0.02  # ... and this fraction of the "before" mean, so a very quiet sensor doesn't trigger on noise
 
 TRACKED_SENSOR: dict[str, str] = {
@@ -41,14 +42,20 @@ class Signal(BaseModel, frozen=True):
     n: int
 
 
+class Measurement(BaseModel, frozen=True):
+    line_oee: float | None  # our line
+    fleet_oee: float | None  # the other lines' average: the control
+    performance: float | None  # the commanded machine's speed: what settings mostly change
+    coverage: float  # least-covered line: below FULL_COVERAGE the OEE values were still warming up
+
+
 class Command(BaseModel):
     machine_type: MachineType
     params: dict[str, float]
     sent_at: datetime
-    line_oee_before: float | None
-    fleet_oee_before: float | None
-    coverage_before: float = 1.0  # least-covered line when sent: below 1 the "before" OEE was still warming up
-    before: dict[str, Signal]  # signal name -> its readings in the minute before sending
+    signals_before: dict[str, Signal]  # signal name -> its readings in the minute before sending
+    oee_before: Measurement
+    oee_after: Measurement | None = None  # taken once, a full window after sending, then frozen
     accepted: bool | None = None  # None while still waiting for evidence
     evidence: str | None = None
 
@@ -77,7 +84,7 @@ def check_accepted(command: Command, readings: list[Reading], now: datetime) -> 
     """(accepted, evidence). None while there's not enough evidence yet and the window is open."""
     start, end = command.sent_at + SETTLE, command.sent_at + SETTLE + ACCEPT_WINDOW
     after = summarize(command.machine_type, [r for r in readings if start <= r.at <= end])
-    for name, before in command.before.items():
+    for name, before in command.signals_before.items():
         now_ = after.get(name)
         if before.n < MIN_READINGS or now_ is None or now_.n < MIN_READINGS:
             continue
@@ -88,9 +95,19 @@ def check_accepted(command: Command, readings: list[Reading], now: datetime) -> 
         return None, None
     if not after:
         return False, "no telemetry after the command"
-    if not command.before:
+    if not command.signals_before:
         return False, "no readings from before the command to compare with"
     return False, "no sensor change: the settings may match what it ran before"
+
+
+def after_is_due(command: Command, now: datetime, window: timedelta, current: Measurement) -> bool:
+    """Take the 'after' measurement once a full window has passed since sending, and only from
+    complete data (a restart in between means waiting until the window is full again)."""
+    return (
+        command.oee_after is None
+        and now >= command.sent_at + window
+        and current.coverage >= FULL_COVERAGE
+    )
 
 
 def fleet_oee(line_oees: dict[str, float | None], our_line: str) -> float | None:

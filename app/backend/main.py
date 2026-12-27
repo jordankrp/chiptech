@@ -17,7 +17,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 
 from broker import Broker, load_config
-from commands import Command, check_accepted, fleet_oee, summarize
+from commands import Command, Measurement, after_is_due, check_accepted, fleet_oee, summarize
 from factory import MACHINE_TYPES, PARAM_RANGES, StateMessage, TelemetryMessage, validate_start_command
 from store import LineStatus, Store
 
@@ -50,8 +50,13 @@ COMMANDS_PATH = Path(__file__).resolve().parent / "recordings" / "commands.json"
 def load_commands() -> dict[str, Command]:
     if not COMMANDS_PATH.exists():
         return {}
-    data = json.loads(COMMANDS_PATH.read_text())
-    return {machine_type: Command.model_validate(c) for machine_type, c in data.items()}
+    commands = {}
+    for machine_type, data in json.loads(COMMANDS_PATH.read_text()).items():
+        try:
+            commands[machine_type] = Command.model_validate(data)
+        except ValueError:
+            log.warning("ignoring saved command for %s in an old format", machine_type)
+    return commands
 
 
 def save_commands() -> None:
@@ -67,24 +72,33 @@ def our_readings(machine_type: str):
     return list(machine.readings) if machine else []
 
 
-def line_oees(lines: list[LineStatus]) -> dict[str, float | None]:
-    return {line.line_id: line.metrics.oee for line in lines}
+def measure(lines: list[LineStatus], machine_type: str) -> Measurement:
+    oees = {line.line_id: line.metrics.oee for line in lines}
+    ours = next((line for line in lines if line.line_id == broker.line_id), None)
+    machine = next((m for m in ours.machines if m.machine_type == machine_type), None) if ours else None
+    return Measurement(
+        line_oee=oees.get(broker.line_id),
+        fleet_oee=fleet_oee(oees, broker.line_id),
+        performance=machine.metrics.performance if machine else None,
+        coverage=min((line.metrics.coverage for line in lines), default=0.0),
+    )
 
 
 def command_statuses(lines: list[LineStatus], now: datetime) -> list[dict]:
-    """Each command with its acceptance (decided from telemetry, then frozen) and OEE now."""
-    oees = line_oees(lines)
-    changed = False
-    for command in commands.values():
+    """Each command with its acceptance and 'after' measurement (both decided once, then
+    frozen), plus the live measurement for while it's still measuring."""
+    statuses, changed = [], False
+    for command in sorted(commands.values(), key=lambda c: MACHINE_TYPES.index(c.machine_type)):
+        current = measure(lines, command.machine_type)
         if command.accepted is None:
             command.accepted, command.evidence = check_accepted(command, our_readings(command.machine_type), now)
             changed |= command.accepted is not None
+        if after_is_due(command, now, store.window, current):
+            command.oee_after, changed = current, True
+        statuses.append({**command.model_dump(), "oee_now": current})
     if changed:
         save_commands()
-    return [
-        {**command.model_dump(), "line_oee_now": oees.get(broker.line_id), "fleet_oee_now": fleet_oee(oees, broker.line_id)}
-        for command in sorted(commands.values(), key=lambda c: MACHINE_TYPES.index(c.machine_type))
-    ]
+    return statuses
 
 
 def on_message(topic: str, data: dict) -> None:
@@ -165,19 +179,16 @@ async def start_machine(machine_type: str, params: dict):
         raise HTTPException(422, str(error))
     topic = f"factory/{broker.line_id}/{machine_type}/cmd/start"
     now = datetime.now(UTC)
-    lines = store.snapshot(now)
-    oees = line_oees(lines)
-    coverage = min((line.metrics.coverage for line in lines), default=0.0)
-    before = summarize(machine_type, [r for r in our_readings(machine_type) if r.at >= now - BEFORE])
+    oee_before = measure(store.snapshot(now), machine_type)
+    signals_before = summarize(machine_type, [r for r in our_readings(machine_type) if r.at >= now - BEFORE])
     try:
         await broker.publish(topic, payload)
     except ConnectionError as error:
         raise HTTPException(503, str(error))
     record(topic, payload, "out")
     commands[machine_type] = Command(
-        machine_type=machine_type, params=payload, sent_at=now, before=before,
-        line_oee_before=oees.get(broker.line_id), fleet_oee_before=fleet_oee(oees, broker.line_id),
-        coverage_before=coverage,
+        machine_type=machine_type, params=payload, sent_at=now,
+        signals_before=signals_before, oee_before=oee_before,
     )
     save_commands()
     log.info("command %s %s", topic, payload)
