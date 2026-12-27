@@ -45,6 +45,13 @@
   #forms button { margin-top: .4rem; padding: .3rem .9rem; font-weight: 600; cursor: pointer; }
   .cmd { font-size: .85rem; margin-top: .5rem; line-height: 1.5; }
   .cmd .step { display: block; }
+  #optimizer .body { padding: 0 1rem 1rem; }
+  #optimizer table { font-size: .9rem; margin-top: .6rem; }
+  #optimizer td, #optimizer th { padding: .3rem .6rem; border-bottom: 1px solid #222; vertical-align: top; }
+  #optimizer button { padding: .3rem .9rem; font-weight: 600; cursor: pointer; margin-right: .5rem; }
+  #opt-state { font-weight: 600; }
+  .progress { display: inline-block; width: 8rem; height: .5rem; background: #333; border-radius: .25rem; vertical-align: middle; }
+  .progress span { display: block; height: 100%; background: #2d7cc4; border-radius: .25rem; }
   .good { color: #5fd38d; } .neutral { color: #aaa; } .failed { color: #ff6b6b; } .pending { color: #f0b429; }
 </style>
 </head>
@@ -62,6 +69,15 @@
   </thead>
   <tbody id="lines"><tr><td colspan="7">Waiting for data…</td></tr></tbody>
 </table>
+<details id="optimizer" open>
+  <summary>Line 8 optimizer: searches each machine's settings for the highest score, one parameter at a time</summary>
+  <div class="body">
+    <button id="opt-start">Start optimizer</button><button id="opt-stop">Stop and keep best</button>
+    <span id="opt-state">—</span> <span id="opt-message" class="failed"></span>
+    <div id="opt-machines"></div>
+    <div id="opt-log"></div>
+  </div>
+</details>
 <details id="controls">
   <summary>Tune line 8 settings: each change shows sent → accepted → effect on line 8's OEE</summary>
   <div id="forms">Loading parameters…</div>
@@ -236,8 +252,71 @@ function lastChange(now) {
   const speed = b.performance !== null && a.performance !== null
     ? ` · speed ${pct(b.performance)} → ${pct(a.performance)}` : "";
   const state = b.coverage < FULL ? " · no reliable before" : c.oee_after ? "" : " · measuring";
+  const o = latest.optimizer;
+  if (o && o.state === "running") return `<span class="change">optimizer running · round ${o.round}</span>`;
   return `<span class="change">last change: ${c.machine_type} ${duration(secondsBetween(c.sent_at, now))} ago${speed}${state}</span>`;
 }
+
+// --- Optimizer ----------------------------------------------------------------------------------
+
+const settings = (params) => Object.entries(params).map(([k, v]) => `${k} ${+v.toFixed(3)}`).join(", ");
+const score = (v) => (v === null || v === undefined ? "—" : pct(v));
+
+function optimizerSummary(o, now) {
+  if (o.state === "running" && o.measuringUntil) {
+    const total = o.evaluationSeconds, left = Math.max(0, (new Date(o.measuringUntil) - new Date(now)) / 1000);
+    const done = Math.min(100, Math.round(100 * (1 - left / total)));
+    return `Running · round ${o.round} · measuring, ${duration(left)} left <span class="progress"><span style="width:${done}%"></span></span>`;
+  }
+  return {
+    idle: "Not started", running: `Running · round ${o.round}`, stopping: "Stopping: applying the best settings…",
+    finished: `Finished after ${o.round} rounds: best settings applied`,
+    stopped: `Stopped after ${o.round} rounds: best settings applied`, failed: "Failed",
+  }[o.state] ?? o.state;
+}
+
+function renderOptimizer(now) {
+  const o = latest.optimizer;
+  if (!o) return;
+  const running = o.state === "running" || o.state === "stopping";
+  document.getElementById("opt-start").disabled = running;
+  document.getElementById("opt-stop").disabled = o.state !== "running";
+  document.getElementById("opt-state").innerHTML = optimizerSummary(o, now);
+  document.getElementById("opt-message").textContent = o.message;
+  for (const button of document.querySelectorAll("#forms button")) button.disabled = running;
+  if (!o.machines.length) { document.getElementById("opt-machines").innerHTML = ""; return; }
+  document.getElementById("opt-machines").innerHTML = `<table>
+    <tr><th>Machine</th><th class="num">Start</th><th class="num">Best</th><th class="num">Gain</th>
+        <th>Now trying</th><th>Best settings</th><th>Status</th></tr>
+    ${o.machines.map((m) => {
+      const gain = m.best_score !== null && m.baseline_score !== null ? `${points(m.best_score - m.baseline_score)} pts` : "—";
+      const trying = m.pending ? m.pending.change : "—";
+      const status = m.done ? '<span class="good">converged</span>'
+        : `searching${m.inert.length ? ` · no effect: ${m.inert.join(", ")}` : ""}`;
+      return `<tr><td>${m.machine_type}</td><td class="num">${score(m.baseline_score)}</td>
+        <td class="num">${score(m.best_score)}</td><td class="num">${gain}</td>
+        <td>${trying}</td><td>${settings(m.best)}</td><td>${status}</td></tr>`;
+    }).join("")}</table>`;
+  const trials = o.machines.flatMap((m) => m.history.map((t) => ({ ...t, machine: m.machine_type })))
+    .sort((a, b) => b.round - a.round).slice(0, 15);
+  document.getElementById("opt-log").innerHTML = trials.length ? `<table>
+    <tr><th class="num">Round</th><th>Machine</th><th>Change</th><th class="num">Score</th><th>Outcome</th></tr>
+    ${trials.map((t) => `<tr><td class="num">${t.round}</td><td>${t.machine}</td><td>${t.change}</td>
+      <td class="num">${score(t.score?.value)}</td>
+      <td class="${t.outcome.startsWith("better") ? "good" : t.outcome.startsWith("worse") ? "failed" : "neutral"}">${t.outcome}</td></tr>`).join("")}
+    </table>` : "";
+}
+
+async function optimizerAction(action) {
+  const response = await fetch(`/api/optimizer/${action}`, { method: "POST" }).catch(() => null);
+  if (!response || !response.ok) {
+    const detail = response ? (await response.json().catch(() => ({}))).detail : "backend unreachable";
+    document.getElementById("opt-message").textContent = `Could not ${action}: ${detail}`;
+  }
+}
+
+document.getElementById("opt-start").addEventListener("click", () => optimizerAction("start"));
+document.getElementById("opt-stop").addEventListener("click", () => optimizerAction("stop"));
 
 async function send(form) {
   const type = form.dataset.machine;
@@ -298,6 +377,7 @@ function render() {
   }).join("");
   prefill(latest.commands);
   renderControls(now);
+  renderOptimizer(now);
   document.getElementById("banner").innerHTML = latest.mqttConnected ? "" :
     '<div class="banner bad">Backend has lost the factory connection: numbers are frozen and will go stale.</div>';
 }

@@ -1,4 +1,4 @@
-"""Wiring: MQTT in -> in-memory store -> WebSocket out, plus the command endpoint.
+"""Wiring: MQTT in -> in-memory store -> WebSocket out, plus commands and the optimizer.
 
 Run from this folder:  uv run uvicorn main:app
 (Only one process may hold the line8 client id: a second one kicks the first.)
@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from broker import Broker, load_config
 from commands import Command, Measurement, after_is_due, check_accepted, fleet_oee, summarize
 from factory import MACHINE_TYPES, PARAM_RANGES, StateMessage, TelemetryMessage, validate_start_command
+from optimizer import Optimizer
 from store import LineStatus, Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -119,6 +120,7 @@ def snapshot() -> dict:
         "windowSeconds": store.window.total_seconds(),
         "lines": lines,
         "commands": command_statuses(lines, now),
+        "optimizer": optimizer.status(),
     })
 
 
@@ -137,10 +139,43 @@ async def push_loop() -> None:
 broker = Broker(load_config(), on_message)
 
 
+async def send_command(machine_type: str, params: dict) -> dict:
+    """Validate, publish and track a cmd/start to one of our machines. Raises ValueError for
+    invalid settings and ConnectionError when the factory connection is down."""
+    payload = validate_start_command(machine_type, params)
+    topic = f"factory/{broker.line_id}/{machine_type}/cmd/start"
+    now = datetime.now(UTC)
+    oee_before = measure(store.snapshot(now), machine_type)
+    signals_before = summarize(machine_type, [r for r in our_readings(machine_type) if r.at >= now - BEFORE])
+    await broker.publish(topic, payload)
+    record(topic, payload, "out")
+    commands[machine_type] = Command(
+        machine_type=machine_type, params=payload, sent_at=now,
+        signals_before=signals_before, oee_before=oee_before,
+    )
+    save_commands()
+    log.info("command %s %s", topic, payload)
+    return {"topic": topic, "payload": payload, "status": "sent"}
+
+
+def machine_history(machine_type: str):
+    machine = store.lines.get(broker.line_id, {}).get(machine_type)
+    return (list(machine.states), list(machine.samples)) if machine else ([], [])
+
+
+# OPTIMIZER_EVAL_S shortens the evaluation window, e.g. for a demo. Default: the OEE window.
+optimizer = Optimizer(
+    send=send_command, history=machine_history, connected=lambda: broker.connected,
+    path=Path(__file__).resolve().parent / "recordings" / "optimizer.json",
+    evaluation=timedelta(seconds=float(os.environ.get("OPTIMIZER_EVAL_S", store.window.total_seconds()))),
+)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     tasks = [asyncio.create_task(broker.run()), asyncio.create_task(push_loop())]
     yield
+    await optimizer.shutdown()  # sends the best settings found while the connection is still up
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -173,26 +208,37 @@ def get_parameters():
 @app.post("/api/machines/{machine_type}/start")
 async def start_machine(machine_type: str, params: dict):
     """Send cmd/start with new parameters to a machine on our own line."""
+    if optimizer.running:
+        raise HTTPException(409, "the optimizer is running: stop it first, or its measurements are spoiled")
     try:
-        payload = validate_start_command(machine_type, params)
+        return await send_command(machine_type, params)
     except ValueError as error:
         raise HTTPException(422, str(error))
-    topic = f"factory/{broker.line_id}/{machine_type}/cmd/start"
-    now = datetime.now(UTC)
-    oee_before = measure(store.snapshot(now), machine_type)
-    signals_before = summarize(machine_type, [r for r in our_readings(machine_type) if r.at >= now - BEFORE])
-    try:
-        await broker.publish(topic, payload)
     except ConnectionError as error:
         raise HTTPException(503, str(error))
-    record(topic, payload, "out")
-    commands[machine_type] = Command(
-        machine_type=machine_type, params=payload, sent_at=now,
-        signals_before=signals_before, oee_before=oee_before,
-    )
-    save_commands()
-    log.info("command %s %s", topic, payload)
-    return {"topic": topic, "payload": payload, "status": "sent"}
+
+
+def current_settings(machine_type: str) -> dict[str, float]:
+    """The last full settings we sent, else the midpoints (what every machine runs since 26 Dec)."""
+    ranges = PARAM_RANGES[machine_type]
+    sent = commands[machine_type].params if machine_type in commands else {}
+    return {name: sent.get(name, (lo + hi) / 2) for name, (lo, hi) in ranges.items()}
+
+
+@app.post("/api/optimizer/start")
+async def start_optimizer():
+    if optimizer.running:
+        raise HTTPException(409, "the optimizer is already running")
+    if not broker.connected:
+        raise HTTPException(503, "factory disconnected")
+    optimizer.start({t: current_settings(t) for t in MACHINE_TYPES}, PARAM_RANGES)
+    return optimizer.status()
+
+
+@app.post("/api/optimizer/stop")
+async def stop_optimizer():
+    optimizer.stop()
+    return optimizer.status()
 
 
 @app.websocket("/ws")

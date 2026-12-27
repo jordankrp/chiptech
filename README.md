@@ -33,6 +33,8 @@ Only one connection per client id is allowed: a second running instance kicks th
 | `app/backend/oee.py` | Pure OEE calculation (availability, performance, quality) per machine and line |
 | `app/backend/store.py` | Bounded per-machine history, staleness, snapshots sorted worst first |
 | `app/backend/broker.py` | MQTT over mTLS: subscribe, reconnect, publish restricted to line 8 |
+| `app/backend/commands.py` | Tracks each command: sent, accepted (inferred from telemetry), before/after measurement |
+| `app/backend/optimizer.py` | Automatic per-machine coordinate search over line 8's settings |
 | `app/backend/main.py` | FastAPI app: WebSocket push every second, command endpoint, serves the frontend |
 | `app/backend/analyze.py` | Offline analysis of recordings: baseline ranking and before/after per command |
 | `app/frontend/index.html` | The supervisor dashboard |
