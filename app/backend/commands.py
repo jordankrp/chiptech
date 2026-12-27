@@ -47,6 +47,7 @@ class Command(BaseModel):
     sent_at: datetime
     line_oee_before: float | None
     fleet_oee_before: float | None
+    coverage_before: float = 1.0  # least-covered line when sent: below 1 the "before" OEE was still warming up
     before: dict[str, Signal]  # signal name -> its readings in the minute before sending
     accepted: bool | None = None  # None while still waiting for evidence
     evidence: str | None = None

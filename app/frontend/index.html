@@ -175,6 +175,9 @@ function effect(c, now, windowSeconds, commands) {
   const net = lineDelta - fleetDelta;
   const text = `Line OEE ${pct(c.line_oee_before)} → ${pct(c.line_oee_now)} (${points(lineDelta)} pts, other lines ${points(fleetDelta)})`;
   const overlap = laterCommand(c, commands, windowSeconds) ? " · overlaps a later change" : "";
+  if (c.coverage_before < 0.999) {
+    return `<span class="step neutral">No before/after: the "before" OEE was measured on only ${pct(c.coverage_before)} of a window (backend had just started). ${text}</span>`;
+  }
   if (elapsed < windowSeconds) {
     return `<span class="step pending">Measuring ${duration(elapsed)} of ${duration(windowSeconds)}: ${text}${overlap}</span>`;
   }
@@ -210,7 +213,7 @@ function lastChange(now) {
   const elapsed = secondsBetween(c.sent_at, now);
   const delta = c.line_oee_before !== null && c.line_oee_now !== null
     ? ` · OEE ${pct(c.line_oee_before)} → ${pct(c.line_oee_now)} (${points(c.line_oee_now - c.line_oee_before)} pts)` : "";
-  const measuring = elapsed < latest.windowSeconds ? " · measuring" : "";
+  const measuring = c.coverage_before < 0.999 ? " · no reliable before" : elapsed < latest.windowSeconds ? " · measuring" : "";
   return `<span class="change">last change: ${c.machine_type} ${duration(elapsed)} ago${delta}${measuring}</span>`;
 }
 

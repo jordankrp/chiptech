@@ -165,7 +165,9 @@ async def start_machine(machine_type: str, params: dict):
         raise HTTPException(422, str(error))
     topic = f"factory/{broker.line_id}/{machine_type}/cmd/start"
     now = datetime.now(UTC)
-    oees = line_oees(store.snapshot(now))
+    lines = store.snapshot(now)
+    oees = line_oees(lines)
+    coverage = min((line.metrics.coverage for line in lines), default=0.0)
     before = summarize(machine_type, [r for r in our_readings(machine_type) if r.at >= now - BEFORE])
     try:
         await broker.publish(topic, payload)
@@ -175,6 +177,7 @@ async def start_machine(machine_type: str, params: dict):
     commands[machine_type] = Command(
         machine_type=machine_type, params=payload, sent_at=now, before=before,
         line_oee_before=oees.get(broker.line_id), fleet_oee_before=fleet_oee(oees, broker.line_id),
+        coverage_before=coverage,
     )
     save_commands()
     log.info("command %s %s", topic, payload)
