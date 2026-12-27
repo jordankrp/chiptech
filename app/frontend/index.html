@@ -69,6 +69,8 @@
 
 <script>
 const OUR_LINE = "line8";
+// Line 8 before any tuning: 145 min recorded 21–26 Dec, from `analyze.py recordings/baseline.jsonl --compare`.
+const BASELINE = { oee: 0.617, performance: 0.740, label: "before tuning (145 min, 21–26 Dec)" };
 const URGENT = new Set(["fault", "emergency-stop"]);
 const SLOW_MARGIN = 0.03;
 const expanded = new Set();
@@ -220,6 +222,13 @@ function renderControls(now) {
   }
 }
 
+function baseline(line) {
+  const { oee, performance } = line.metrics;
+  const vs = (value, base) => (value === null ? "—" : `${pct(value)} (${points(value - base)} pts)`);
+  return `<span class="change">${BASELINE.label}: OEE ${pct(BASELINE.oee)}, speed ${pct(BASELINE.performance)}` +
+    ` → now OEE ${vs(oee, BASELINE.oee)}, speed ${vs(performance, BASELINE.performance)}</span>`;
+}
+
 function lastChange(now) {
   if (!latest.commands.length) return "";
   const c = latest.commands.reduce((x, y) => (new Date(y.sent_at) > new Date(x.sent_at) ? y : x));
@@ -278,7 +287,7 @@ function render() {
     if (line === worst) classes.push("worst");
     if (line.stale || line.metrics.coverage < 0.999) classes.push("untrusted");
     const row = `<tr class="${classes.join(" ")}" data-line="${line.line_id}">
-      <td>${line.line_id}${line.line_id === OUR_LINE ? '<span class="tag">our line</span>' + lastChange(now) : ""}</td>
+      <td>${line.line_id}${line.line_id === OUR_LINE ? '<span class="tag">our line</span>' + baseline(line) + lastChange(now) : ""}</td>
       <td class="num oee">${pct(line.metrics.oee)}</td>
       <td class="num">${pct(line.metrics.availability)}</td>
       <td class="num">${pct(line.metrics.performance)}</td>
